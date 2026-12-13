@@ -58,11 +58,21 @@ function toast(msg, type = 'info', ms = 2800) {
  * opts.input：显示单个输入框，返回 {ok, value}。
  * opts.checkboxes：[{id, label, checked, len}] 多选列表，返回 {ok, checked: [选中的 id]}。
  * opts.budget：多选时的内容预算统计（超出警告）。 */
+// 图中验证反馈2（2026-12-07）：全局 Esc 处理需要触达当前弹窗的「关闭保留」语义——
+// confirmDialog 打开时在此登记 dismiss 回调（等同点空白遮罩），关闭/清理时置空；
+// 全局 Esc 优先走它；未登记时回退为点击取消按钮（旧语义，行为不变）。
+let activeConfirmDismiss = null;
 function confirmDialog(text, okLabel = '确定', opts = {}) {
   return new Promise((resolve) => {
     const dlg = $('#confirmDialog');
-    $('#confirmText').textContent = text;
+    // 功能报告 3-#4：opts.html 时允许富文本确认内容（仅用于本前端自构造的受控 HTML）
+    if (opts.html) $('#confirmText').innerHTML = text; else $('#confirmText').textContent = text;
     $('#confirmOkBtn').textContent = okLabel;
+    // 图中必修1（2026-12-07）：支持自定义取消按钮文案与「关闭保留」第三态——
+    // dismissValue 未传时行为完全不变（点空白/ESC = 取消 = false）；传入后点空白/ESC 返回该值，
+    // 与取消按钮（cancelLabel，如「丢弃」）区分开：只有明确点击丢弃才走「丢弃」分支
+    $('#confirmCancelBtn').textContent = opts.cancelLabel || '取消';
+    const dismissValue = opts.dismissValue !== undefined ? opts.dismissValue : false;
     const inputEl = $('#confirmInput');
     const checksEl = $('#confirmChecks');
     const hasInput = !!opts.input;
@@ -112,18 +122,20 @@ function confirmDialog(text, okLabel = '确定', opts = {}) {
       .filter((c, i) => checksEl.querySelector('[data-i="' + i + '"]').checked)
       .map((c) => c.id);
     const done = (v) => { dlg.classList.add('hidden'); inputEl.classList.add('hidden'); checksEl.classList.add('hidden'); cleanup(); resolve(v); };
+    activeConfirmDismiss = () => done(hasInput || hasChecks ? { ok: false } : dismissValue);
     function cleanup() {
       $('#confirmOkBtn').onclick = null;
       $('#confirmCancelBtn').onclick = null;
       dlg.onclick = null;
       inputEl.onkeydown = null;
+      activeConfirmDismiss = null;
     }
     $('#confirmOkBtn').onclick = () => done(hasInput ? { ok: true, value: inputEl.value } : hasChecks ? { ok: true, checked: collectChecked() } : true);
     $('#confirmCancelBtn').onclick = () => done(hasInput || hasChecks ? { ok: false } : false);
-    dlg.onclick = (e) => { if (e.target === dlg) done(hasInput || hasChecks ? { ok: false } : false); };
+    dlg.onclick = (e) => { if (e.target === dlg) done(hasInput || hasChecks ? { ok: false } : dismissValue); };
     inputEl.onkeydown = (e) => {
       if (e.key === 'Enter') { e.preventDefault(); done(hasInput ? { ok: true, value: inputEl.value } : hasChecks ? { ok: true, checked: collectChecked() } : true); }
-      if (e.key === 'Escape') { e.preventDefault(); done(hasInput || hasChecks ? { ok: false } : false); }
+      if (e.key === 'Escape') { e.preventDefault(); done(hasInput || hasChecks ? { ok: false } : dismissValue); }
     };
   });
 }
@@ -415,6 +427,10 @@ async function loadNotes() {
     renderNoteList();
     renderTags();
     $('#mainLoading').classList.add('hidden');
+    // 功能报告 3-#2/F3：旧单键草稿迁移 + 清理已不存在笔记的草稿（分键后防无界累积）
+    const noteIdSet = new Set(state.notes.map((n) => n.id));
+    migrateLegacyDrafts(DRAFT_UID, noteIdSet);
+    sweepDrafts(DRAFT_UID, noteIdSet);
     if (state.notes.length) {
       await selectNote(state.notes[0].id, { saveCurrent: false });
     } else {
@@ -777,9 +793,18 @@ async function selectNote(id, opts = {}) {
   if (saveCurrent) {
     const fr = await flushSave();
     if (!fr.ok) {
-      // F01：保存失败不放行切换——默认留在当前笔记（草稿与自动重试仍在），用户确认后才丢弃
-      const go = await confirmDialog('当前笔记保存失败，直接切换将丢失未保存的修改（已留本地草稿，稍后可恢复）。仍要切换吗？', '仍要切换');
-      if (!go) return;
+      // 图中必修（2026-12-08）：先尝试把最新内容同步写入草稿，只有确认写入成功才提示「可恢复」；
+      // 写入失败（浏览器空间不足等）时默认留在编辑器，只有明确选择「放弃修改并离开」才切换
+      const backedUp = syncDraftNow(DRAFT_UID, state.currentId);
+      if (!backedUp) {
+        const res = await confirmDialog('警告：保存失败，且最新修改未能写入本地草稿（浏览器空间不足？）——现在离开将丢失。', '放弃修改并离开', { cancelLabel: '留在编辑器', dismissValue: 'dismissed' });
+        if (res !== true) return; // 默认留在编辑器（含点空白/ESC 关闭）
+      } else {
+        const go = await confirmDialog('当前笔记保存失败，直接切换将丢失未保存的修改（已留本地草稿，稍后可恢复）。仍要切换吗？', '仍要切换');
+        if (!go) return;
+      }
+      // 审查 R-5：确认离开时已由 syncDraftNow 把当前内容落草稿（成功才提示可恢复）；
+      // 「切换前最后 <1s 的输入」不再依赖节流定时器兑底；写入失败时用户已明确选择放弃
     }
   }
 
@@ -979,10 +1004,92 @@ function onEditorInput(e) {
 const DRAFT_KEY = '***';
 const CONFLICT_KEY = '***';
 function readStore(key) { try { return JSON.parse(localStorage.getItem(key) || 'null'); } catch (_) { return null; } }
-function writeStore(key, v) { try { localStorage.setItem(key, JSON.stringify(v)); } catch (_) {} }
+function writeStore(key, v) { try { localStorage.setItem(key, JSON.stringify(v)); return true; } catch (_) { return false; } }
 function clearStore(key, noteId) {
   const d = readStore(key);
   if (!noteId || !d || d.noteId === noteId) { try { localStorage.removeItem(key); } catch (_) {} }
+}
+// ---- 功能报告 3-#2（2026-11-25）：草稿/冲突版本按「笔记」分键——旧单键先后编辑多篇会互相覆盖；
+// DRAFT_KEY / CONFLICT_KEY 旧单键保留仅用于一次性迁移，迁完即删 ----
+const DRAFT_PREFIX = 'nsdraft:';
+const CONFLICT_PREFIX = 'nsconflict:';
+// 切换工作副本只写一个标记，不搬动或覆盖正文。旧数据没有标记，沿用原键。
+const DRAFT_SLOT_PREFIX = 'nsdraft-slot:';
+// local 单用户（server 版按账号分键）：uid 固定常量，与 server 版函数体逐行同构、键空间退化为单一命名空间
+const DRAFT_UID = 'local';
+function draftSlots(userId, noteId) {
+  const suffix = (userId || '') + ':' + noteId;
+  const marker = DRAFT_SLOT_PREFIX + suffix;
+  const selection = readStore(marker);
+  const swapped = selection === true;
+  return {
+    marker, swapped, hasSelection: typeof selection === 'boolean',
+    working: (swapped ? CONFLICT_PREFIX : DRAFT_PREFIX) + suffix,
+    other: (swapped ? DRAFT_PREFIX : CONFLICT_PREFIX) + suffix,
+  };
+}
+function draftKey(userId, noteId) { return draftSlots(userId, noteId).working; }
+function conflictKey(userId, noteId) { return draftSlots(userId, noteId).other; }
+function clearDraft(userId, noteId) {
+  if (!userId || !noteId) return;
+  try { localStorage.removeItem(draftKey(userId, noteId)); } catch (_) {}
+}
+/** 图中必修（2026-12-08）：离开确认前把编辑器当前内容同步写入草稿，返回是否确认写入成功——
+ * 提示「可恢复」之前必须先确认最新修改真的落进了草稿（writeStore 失败如配额满时如实报告） */
+function syncDraftNow(userId, noteId) {
+  if (!userId || !noteId) return false;
+  return writeStore(draftKey(userId, noteId), {
+    noteId,
+    title: $('#titleInput').value,
+    content: $('#contentInput').value,
+    tags: parseTags($('#tagsInput').value),
+    at: Date.now(),
+  });
+}
+/** 一次性迁移：旧单键草稿/冲突版本迁到新键；写入失败（如配额不足）时保留旧键原稿，
+ * 绝不在落新键之前删旧键（local 单用户无账号归属问题，noteId 属于当前笔记列表才迁并删旧键） */
+function migrateLegacyDrafts(userId, knownIds) {
+  if (!userId || !knownIds) return;
+  try {
+    const legacy = readStore(DRAFT_KEY);
+    if (legacy && legacy.noteId && knownIds.has(legacy.noteId)) {
+      const k = draftKey(userId, legacy.noteId);
+      let migrated = !!localStorage.getItem(k);
+      if (!migrated) {
+        try { localStorage.setItem(k, JSON.stringify(legacy)); migrated = true; } catch (_) {}
+      }
+      if (migrated) { try { localStorage.removeItem(DRAFT_KEY); } catch (_) {} }
+    }
+  } catch (_) {}
+  try {
+    const legacyC = readStore(CONFLICT_KEY);
+    if (legacyC && legacyC.noteId && knownIds.has(legacyC.noteId)) {
+      const k = conflictKey(userId, legacyC.noteId);
+      let migrated = !!localStorage.getItem(k);
+      if (!migrated) {
+        try { localStorage.setItem(k, JSON.stringify(legacyC)); migrated = true; } catch (_) {}
+      }
+      if (migrated) { try { localStorage.removeItem(CONFLICT_KEY); } catch (_) {} }
+    }
+  } catch (_) {}
+}
+/** 清理已不存在笔记的草稿键（分键后防无界累积） */
+function sweepDrafts(userId, knownIds) {
+  if (!userId) return;
+  try {
+    const drop = [];
+    const prefixes = [DRAFT_PREFIX, CONFLICT_PREFIX, DRAFT_SLOT_PREFIX].map((p) => p + userId + ':');
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      const prefix = k && prefixes.find((p) => k.startsWith(p));
+      if (!prefix) continue;
+      const noteId = k.slice(prefix.length);
+      if (knownIds.has(noteId)) continue;
+      const slots = draftSlots(userId, noteId);
+      if (k === slots.working || (k === slots.marker && !localStorage.getItem(slots.other))) drop.push(k);
+    }
+    drop.forEach((k) => { try { localStorage.removeItem(k); } catch (_) {} });
+  } catch (_) {}
 }
 let draftTimer = null;
 function writeDraftThrottled() {
@@ -992,8 +1099,9 @@ function writeDraftThrottled() {
   draftTimer = setTimeout(() => {
     draftTimer = null;
     const noteId = state.currentId;
-    if (!noteId || !state.dirty) return;
-    writeStore(DRAFT_KEY, {
+    const uid = DRAFT_UID;
+    if (!noteId || !uid || !state.dirty) return;
+    writeStore(draftKey(uid, noteId), {
       noteId,
       title: $('#titleInput').value,
       content: $('#contentInput').value,
@@ -1009,6 +1117,8 @@ async function performSave(opts = {}) {
   if (state.saveTimer) { clearTimeout(state.saveTimer); state.saveTimer = null; }
 
   const savedNoteId = state.currentId;
+  const saveUid = DRAFT_UID;
+  const workingKey = draftKey(saveUid, savedNoteId);
   const seq = state.editSeq; // 快照编辑序号：保存期间有新输入则不清 dirty
   const note = getNote(savedNoteId);
   if (!note) return { ok: true };
@@ -1025,9 +1135,13 @@ async function performSave(opts = {}) {
   try {
     const saved = unwrapNote(await api('/api/notes/' + savedNoteId, { method: 'PUT', body: payload }));
     const fresh = getNote(savedNoteId);
-    if (!fresh) { clearStore(DRAFT_KEY, savedNoteId); return { ok: true }; }
+    if (!fresh) return { ok: true }; // 笔记已被删除：丢弃响应
     Object.assign(fresh, saved);
-    clearStore(DRAFT_KEY, savedNoteId);
+    // 功能报告 3-F3（2026-11-26）：只清「与服务器已确认版本一致」的草稿——在途保存期间的新输入
+    // （更新版本的草稿）不能被旧保存响应清掉，否则补存失败 + 关页/崩溃会丢最后一段
+    if (draftKey(saveUid, savedNoteId) === workingKey && sameCopy(readStore(workingKey), saved)) {
+      clearDraft(saveUid, savedNoteId);
+    }
     if (seq === state.editSeq) {
       state.dirty = false; // 保存期间无新输入：真正保存完成
       state.lastSavedAt = Date.now();
@@ -1044,31 +1158,49 @@ async function performSave(opts = {}) {
       // F02 定案 + 审查 A-2 修正：冲突草稿以「编辑器当前内容」为准——保存等待期间的新输入不能丢；
       // 以已保存版本为准重置编辑器后，用户重开该笔记可完整恢复自己的修改（含最新输入与标签）
       const sameNote = state.currentId === savedNoteId;
-      writeStore(CONFLICT_KEY, {
+      // 图中必修1（2026-12-07）：本地备份写入成功才按服务器版本重置编辑器——
+      // 写入失败（浏览器空间不足等）时保留编辑器里的修改并明确告警——绝不能两份皆失还谎称已留草稿。
+      // 图中必修（2026-12-08）：备份智能选位——conflictKey 已存有另一份不同内容（如刚恢复其中一份、
+      // 另一份仍在保留）时不覆盖它，改写 draftKey（该位置已腾空），两份副本都不丢
+      const backupPayload = {
         noteId: savedNoteId,
         title: sameNote ? $('#titleInput').value.trim() : payload.title,
         content: sameNote ? $('#contentInput').value : payload.content,
         tags: sameNote ? parseTags($('#tagsInput').value) : payload.tags,
         at: Date.now(),
-      });
+      };
+      const existingConf = readStore(conflictKey(saveUid, savedNoteId));
+      // 保存期间另一页面（或本页弹窗流程）已改变恢复选择（slot 标记）——此时编辑器内容属于另一份
+      // 副本语境，按旧语义备份会覆盖新选择的工作副本；直接放弃本次冲突备份，让用户在新选择下重新确认
+      // （server 版同位置的 leaveUid !== saveUid 账号守卫在 local 单用户下不适用，已省）
+      if (draftKey(saveUid, savedNoteId) !== workingKey) {
+        toast('草稿恢复选择已变化，本次保存未完成，请确认当前修改', 'error');
+        return { ok: false, error: e };
+      }
+      const confHoldsOtherCopy = existingConf && !sameCopy(existingConf, backupPayload);
+      const backupOk = writeStore(
+        confHoldsOtherCopy ? draftKey(saveUid, savedNoteId) : conflictKey(saveUid, savedNoteId),
+        backupPayload
+      );
       const freshConflict = getNote(savedNoteId);
+      if (!backupOk) {
+        // 图中验证反馈1（2026-12-07）：备份失败时不同步服务器版本——本地笔记保留原版本号，
+        // 后续任何保存（继续输入/切换笔记冲刷/重试）仍以旧版本提交，被 409 再次拦截，
+        // 直到用户解决冲突；绝不能携带新版本号静默覆盖另一窗口的修改
+        if (state.currentId === savedNoteId) { state.dirty = true; updateSaveStatus(); }
+        toast('警告：该笔记刚在其它窗口被修改，且本地备份写入失败（浏览器空间不足？）。' +
+          (sameNote ? '你刚才的修改仍保留在编辑器中，尚未同步到服务器，请手动复制或另存，以免丢失' : '刚才提交的修改未能保留，请检查存储空间后重试'), 'error', 10000);
+        return { ok: true };
+      }
       if (freshConflict) Object.assign(freshConflict, e.data.serverNote);
       if (state.currentId === savedNoteId) fillEditor(freshConflict);
       state.dirty = false;
       state.lastSavedAt = Date.now();
-      toast('该笔记已在其它窗口被修改，已按已保存版本为准；你刚才的修改已留为本地草稿，重新打开该笔记可恢复', 'info', 6000);
+      toast('该笔记刚在其它窗口被修改，已按服务器版本为准；你刚才的修改已留为本地草稿，重新打开该笔记可恢复', 'info', 6000);
       return { ok: true };
     }
-    // 审查 A-3 修正：失败立即落草稿（节流定时器可能还没到），杀进程不丢本次会话输入
-    if (state.currentId === savedNoteId) {
-      writeStore(DRAFT_KEY, {
-        noteId: savedNoteId,
-        title: $('#titleInput').value,
-        content: $('#contentInput').value,
-        tags: parseTags($('#tagsInput').value),
-        at: Date.now(),
-      });
-    }
+    // 保存失败不在此落草稿：编辑期间已有 1s 节流草稿覆盖输入，离开时有 syncDraftNow 兜底；
+    // 此处再写会覆盖双份保留场景中刚恢复的工作副本（含 slot 选择语义，图中必修 2026-12-08）
     toast('保存失败：' + e.message, 'error');
     if (!state.saveTimer) state.saveTimer = setTimeout(saveCurrent, 5000);
     return { ok: false, error: e };
@@ -1094,23 +1226,122 @@ async function flushSave() {
   return (r.ok && !state.dirty) ? { ok: true } : { ok: false, error: r.error };
 }
 
-/** F01：打开笔记时检测本地草稿/冲突版本，提示恢复 */
+/** 两份副本是否内容一致（标题/正文/标签）——恢复流程与 409 备份选位共用 */
+function sameCopy(a, b) {
+  return !!a && !!b && (a.content || '') === (b.content || '')
+    && (a.title || '') === (b.title || '')
+    && JSON.stringify(a.tags || []) === JSON.stringify(b.tags || []);
+}
+
+/** F01：打开笔记时检测本地草稿/冲突版本，提示恢复（功能报告 3-#2：按笔记分键；比较含标签） */
 async function maybeRestoreDraft(note) {
   if (!note || !note.id) return;
-  const conf = readStore(CONFLICT_KEY);
-  if (conf && conf.noteId === note.id) {
-    const when = conf.at ? new Date(conf.at).toLocaleTimeString() : '';
-    const go = await confirmDialog('检测到上次被已保存版本覆盖前的本地修改（' + when + '）。恢复到编辑器？', '恢复');
-    if (go) applyDraft(conf);
-    clearStore(CONFLICT_KEY, note.id);
+  const uid = DRAFT_UID; // local 单用户：无账号切换，仅保留「弹窗期间切笔记」竞态守卫
+  const slots = draftSlots(uid, note.id);
+  const conf = readStore(slots.other);
+  const d = readStore(slots.working);
+  const dropKey = (key) => { try { localStorage.removeItem(key); } catch (_) {} };
+  // 图中必修（2026-12-08）：冲突稿与草稿同时存在且内容不同 → 双份选择弹窗——
+  // 展示各自保存时间，用户选择恢复哪一份；恢复一份后另一份保留，直到用户明确丢弃。
+  // 旧实现在此优先问冲突稿且恢复后把冲突稿覆写进草稿键——更新的一份被静默覆盖，无选择机会
+  if (conf && d && !sameCopy(conf, d)) {
+    const tC = conf.at ? new Date(conf.at).toLocaleString() : '未知时间';
+    const tD = d.at ? new Date(d.at).toLocaleString() : '未知时间';
+    const confNewer = (conf.at || 0) >= (d.at || 0);
+    const otherLabel = slots.swapped ? '保留的副本' : '冲突稿';
+    const text = '检测到两份不同的本地副本：\n① ' + otherLabel + '（保存于 ' + tC + '）\n② 本地草稿（保存于 ' + tD + '）\n\n恢复其中一份，另一份会保留。';
+    const res = await confirmDialog(text, confNewer ? '恢复' + otherLabel : '恢复草稿', {
+      cancelLabel: confNewer ? '恢复草稿' : '恢复' + otherLabel,
+      dismissValue: 'dismissed',
+    });
+    if (res === 'dismissed') return;
+    const restoreConf = res === confNewer;
+    if (state.currentId !== note.id) return;
+    if (draftSlots(uid, note.id).swapped !== slots.swapped ||
+        !sameCopy(conf, readStore(slots.other)) || !sameCopy(d, readStore(slots.working))) {
+      toast('本地副本已变化，请重新打开笔记后选择', 'info');
+      return;
+    }
+    if ((restoreConf || !slots.hasSelection) && !writeStore(slots.marker, restoreConf ? !slots.swapped : slots.swapped)) {
+      toast('未能记录恢复选择，两份副本均已保留，请检查浏览器存储空间后重试', 'error');
+      return;
+    }
+    // 保留所选正文，直到 performSave 收到匹配的服务器确认；之后的编辑只写工作键
+    applyDraft(restoreConf ? conf : d);
+    // 追问另一份的去留（保留默认；只有明确点击「丢弃」才删除）
+    const other = restoreConf
+      ? { name: '本地草稿', at: d.at, key: slots.working }
+      : { name: otherLabel, at: conf.at, key: slots.other };
+    const tO = other.at ? new Date(other.at).toLocaleString() : '未知时间';
+    const drop = await confirmDialog('已恢复' + (restoreConf ? otherLabel : '本地草稿') + '（保存于 ' + (restoreConf ? tC : tD) + '）。另一份——' + other.name + '（保存于 ' + tO + '）仍保留，下次打开仍可找回。要现在丢弃它吗？', '丢弃', { cancelLabel: '保留' });
+    if (drop === true && state.currentId === note.id &&
+        conflictKey(uid, note.id) === other.key && sameCopy(restoreConf ? d : conf, readStore(other.key))) {
+      dropKey(other.key);
+    }
     return;
   }
-  const d = readStore(DRAFT_KEY);
-  if (!d || d.noteId !== note.id) return;
-  if ((d.content || '') === (note.content || '') && (d.title || '') === (note.title || '')) { clearStore(DRAFT_KEY, note.id); return; }
+  if (conf) {
+    // 冲突稿与服务器已确认版本一致 → 恢复/保存流程的冗余键，静默清理（草稿键由下方 draft 分支处理）
+    if (!slots.hasSelection && sameCopy(conf, note)) { dropKey(slots.other); return; }
+    const when = conf.at ? new Date(conf.at).toLocaleTimeString() : '';
+    // 图中必修1（2026-12-07）：恢复弹窗三态——「恢复」「丢弃」「关闭保留」。
+    // 点空白遮罩或 ESC 关闭（dismissed）时保留冲突稿，下次打开再询问；只有明确点击「丢弃」才删除。
+    const res = await confirmDialog('检测到本笔记的本地副本（' + when + '）。恢复到编辑器？（关闭弹窗将保留该副本）', '恢复', { cancelLabel: '丢弃', dismissValue: 'dismissed' });
+    if (res === 'dismissed') return;
+    if (state.currentId !== note.id ||
+        conflictKey(uid, note.id) !== slots.other || !sameCopy(conf, readStore(slots.other))) return;
+    // 安全待修清单 F3（2026-12-07）：写入兜底成功才删除冲突稿——writeStore 失败（浏览器空间不足）时
+    // 保留冲突稿，绝不能两份皆失；服务器保存也失败时，重开仍能从冲突稿找回原稿。
+    // 图中必修（2026-12-08）：draftKey 已有其他内容（另一份）时不覆盖——另一份保留，冲突稿键可删
+    let canDropConflict = false;
+    if (res === true) {
+      const cur = readStore(slots.working);
+      if (cur && !sameCopy(cur, conf)) {
+        toast('本地草稿已变化，请重新打开笔记后选择', 'info');
+        return;
+      }
+      applyDraft(conf);
+      if (!cur) {
+        // 功能报告 3-F3：恢复内容同步落 per-note 草稿兜底——恢复后首次保存失败（网络 5xx）时，
+        // 重开该笔记仍能从草稿找回；写入失败则保留冲突稿兜底
+        canDropConflict = writeStore(draftKey(uid, note.id), {
+          noteId: note.id,
+          title: conf.title || '',
+          content: conf.content || '',
+          tags: conf.tags || [],
+          at: conf.at || Date.now(),
+        });
+      } else {
+        // draftKey 已有内容：与冲突稿一致（已兜底）或为另一份（保留）——冲突稿已进编辑器，键可删
+        canDropConflict = true;
+      }
+    } else {
+      canDropConflict = true; // 明确点击「丢弃」：删除冲突稿副本
+    }
+    if (canDropConflict) dropKey(conflictKey(uid, note.id));
+    return;
+  }
+  if (!d) return;
+  // 功能报告 3-#2：标签也是用户内容——只改标签未保存的草稿同样提示恢复（旧实现比较不含标签，会静默丢弃）
+  if (sameCopy(d, note)) { clearDraft(uid, note.id); return; }
+  // 功能报告 3-F3：草稿时间早于服务器已确认版本（他端已保存更新版本）时不再无条件提示「比当前内容新」——
+  // 旧实现无条件提示会诱导用旧稿覆盖服务器新版本；草稿保留不删（防丢），
+  // 待其内容与服务器版本一致（打开时自动清）或被成功保存后自然清理
+  const serverAt = new Date(note.updatedAt || 0).getTime() || 0;
+  // 安全待修清单 F3（2026-12-07）/ 图中必修1（2026-12-07）：较早但内容不同的本地稿不再静默隐藏，
+  // 且恢复弹窗三态——关闭保留草稿，明确「丢弃」才删除
+  if (serverAt && d.at && d.at < serverAt) {
+    const whenOld = d.at ? new Date(d.at).toLocaleString() : '';
+    const res = await confirmDialog('检测到本笔记的本地草稿（' + whenOld + '），早于当前版本且内容不同——当前版本可能已在其他窗口保存。恢复这份草稿到编辑器？（关闭弹窗将保留该草稿）', '恢复草稿', { cancelLabel: '丢弃', dismissValue: 'dismissed' });
+    if (res === 'dismissed') return;
+    if (res === true) applyDraft(d); else clearDraft(uid, note.id);
+    return;
+  }
   const when2 = d.at ? new Date(d.at).toLocaleTimeString() : '';
-  const go2 = await confirmDialog('检测到本笔记未保存的本地草稿（' + when2 + '），比当前内容新。恢复到编辑器？', '恢复草稿');
-  if (go2) applyDraft(d); else clearStore(DRAFT_KEY, note.id);
+  // 图中必修1：三态弹窗——关闭保留草稿，明确「丢弃」才删除
+  const res = await confirmDialog('检测到本笔记未保存的本地草稿（' + when2 + '），比当前内容新。恢复到编辑器？（关闭弹窗将保留该草稿）', '恢复草稿', { cancelLabel: '丢弃', dismissValue: 'dismissed' });
+  if (res === 'dismissed') return;
+  if (res === true) applyDraft(d); else clearDraft(uid, note.id);
 }
 
 function applyDraft(d) {
@@ -2115,7 +2346,6 @@ async function startReviewFromSelect() {
       readInfo: readScopeText(data.included, data.totalChars),
     };
     state.report = null;
-    writeStore(RV_KEY, { sessionId: data.sessionId, noteTitle: state.review.noteTitle, at: Date.now() });
     openReviewView();
   } catch (e) {
     toast('开始复盘失败：' + e.message, 'error');
@@ -2274,56 +2504,134 @@ function nextQuestion() {
   renderReviewQuestion();
 }
 
-/** F03：恢复上次未完成的复盘（含 done 补生成报告分支） */
-async function maybeResumeReview() {
-  if (state.review) return;
-  if (!$('#confirmDialog').classList.contains('hidden')) return; // 已有弹窗在先，不打断
-  const saved = readStore(RV_KEY);
-  if (!saved || !saved.sessionId) return;
-  try {
-    const data = await api('/api/ai/review/active', { method: 'POST', body: {} });
-    const s = (data.sessions || []).find((x) => x.sessionId === saved.sessionId);
-    if (!s) { clearStore(RV_KEY); return; }
-    if (s.done) {
-      // F03 定稿：答题已完成但报告未生成——补生成报告
-      const go = await confirmDialog('上次复盘「' + (s.noteTitle || '无标题笔记') + '」已完成答题但未生成报告。现在生成复盘报告？', '生成报告');
-      if (!go || state.review) return;
-      state.review = {
-        sessionId: s.sessionId,
-        question: '',
-        qIndex: s.askedCount || 1,
-        total: s.questions || null,
-        correctCount: (s.stats && s.stats.yes) || 0,
-        answered: s.answered || 0,
-        done: true,
-        nextQuestion: null,
-        verdict: null,
-        noteTitle: s.noteTitle || '',
-        readInfo: readScopeText(s.included, s.totalChars),
-      };
-      writeStore(RV_KEY, { sessionId: s.sessionId, noteTitle: s.noteTitle, at: Date.now() });
-      openReviewView();
-      await endReview(true);
-      return;
-    }
-    const go = await confirmDialog('检测到未完成的复盘「' + (s.noteTitle || '无标题笔记') + '」（已答 ' + (s.answered || 0) + ' 题，24 小时内有效）。继续这次复盘？', '继续复盘');
-    if (!go || state.review) return;
+/** 功能报告 3-#6：恢复提示的「已关闭」记录（本机只记录用户关闭过哪些会话的提示，防重复打扰；随会话 24h TTL 过期清理） */
+function readResumeDismissed() {
+  const d = readStore(RV_KEY);
+  return (d && typeof d === 'object' && !Array.isArray(d)) ? d : {};
+}
+function dismissResumePrompt(sessionId) {
+  const d = readResumeDismissed();
+  const now = Date.now();
+  d[sessionId] = now;
+  for (const k of Object.keys(d)) {
+    if (typeof d[k] !== 'number' || now - d[k] > 24 * 60 * 60 * 1000) delete d[k];
+  }
+  writeStore(RV_KEY, d);
+}
+/** F03 / 功能报告 3-F6b：恢复未完成复盘——从服务端活跃会话列表应用（不再依赖本机开局标记，多局都能找回） */
+function applyResumeSession(s) {
+  if (s.done) {
     state.review = {
       sessionId: s.sessionId,
-      question: s.nextQuestion || '（无问题内容）',
+      question: '',
       qIndex: s.askedCount || 1,
       total: s.questions || null,
       correctCount: (s.stats && s.stats.yes) || 0,
       answered: s.answered || 0,
-      done: false,
+      done: true,
       nextQuestion: null,
       verdict: null,
       noteTitle: s.noteTitle || '',
       readInfo: readScopeText(s.included, s.totalChars),
     };
-    state.report = null;
     openReviewView();
-  } catch (_) { /* 静默：会话可能已过期 */ }
+    return endReview(true);
+  }
+  state.review = {
+    sessionId: s.sessionId,
+    question: s.nextQuestion || '（无问题内容）',
+    qIndex: s.askedCount || 1,
+    total: s.questions || null,
+    correctCount: (s.stats && s.stats.yes) || 0,
+    answered: s.answered || 0,
+    done: false,
+    nextQuestion: null,
+    verdict: null,
+    noteTitle: s.noteTitle || '',
+    readInfo: readScopeText(s.included, s.totalChars),
+  };
+  state.report = null;
+  openReviewView();
+  return null;
+}
+
+async function maybeResumeReview() {
+  if (state.review) return;
+  if (!$('#confirmDialog').classList.contains('hidden')) return; // 已有弹窗在先，不打断
+  let data;
+  try {
+    data = await api('/api/ai/review/active', { method: 'POST', body: {} });
+  } catch (_) { return; } // 接口不可用：静默跳过，不打扰
+  const dismissed = readResumeDismissed();
+  const list = (data.sessions || []).filter((x) => x && x.sessionId && !dismissed[x.sessionId]);
+  if (!list.length) return;
+  const s = list[0]; // 服务端按最近更新在前排序：一次只提示最近的一局，其余随下次进入再提示
+  let go;
+  if (s.done) {
+    go = await confirmDialog('有上次复盘「' + (s.noteTitle || '无标题笔记') + '」已完成答题但未生成报告。现在生成复盘报告？', '生成报告');
+  } else {
+    go = await confirmDialog('有未完成的复盘「' + (s.noteTitle || '无标题笔记') + '」（已答 ' + (s.answered || 0) + ' 题，24 小时内有效）。继续这次复盘？', '继续复盘');
+  }
+  if (!go || state.review) { dismissResumePrompt(s.sessionId); return; }
+  await applyResumeSession(s);
+}
+
+/** 功能报告 3-F6b：设置 → 复盘历史页顶部的「进行中的复盘」主动入口——取消自动提示后仍可主动找回 */
+async function renderActiveReviews() {
+  const box = $('#activeReviewBox');
+  if (!box) return;
+  let data;
+  try {
+    data = await api('/api/ai/review/active', { method: 'POST', body: {} });
+  } catch (_) { box.classList.add('hidden'); return; }
+  const list = (data.sessions || []).filter((x) => x && x.sessionId);
+  if (!list.length) { box.innerHTML = ''; box.classList.add('hidden'); return; }
+  box.classList.remove('hidden');
+  box.innerHTML = '<div class="active-review-head">进行中的复盘（24 小时内有效）</div>' + list.map((s) =>
+    '<div class="active-review-row">' +
+      '<span class="active-review-name">「' + esc(s.noteTitle || '无标题') + '」</span>' +
+      '<span class="active-review-meta">已答 ' + (s.answered || 0) + ' 题' + (s.done ? ' · 待生成报告' : '') + '</span>' +
+      '<button type="button" class="btn" data-ar-resume="' + esc(s.sessionId) + '">' + (s.done ? '生成报告' : '继续') + '</button>' +
+      '<button type="button" class="btn danger-ghost" data-ar-abandon="' + esc(s.sessionId) + '">放弃</button>' +
+    '</div>'
+  ).join('');
+  $$('#activeReviewBox [data-ar-resume]').forEach((btn) => btn.addEventListener('click', () => resumeFromActive(btn.dataset.arResume)));
+  $$('#activeReviewBox [data-ar-abandon]').forEach((btn) => btn.addEventListener('click', () => abandonFromActive(btn.dataset.arAbandon)));
+}
+
+let resumeSeq = 0;
+async function resumeFromActive(sessionId) {
+  if (state.review) { toast('当前已有复盘进行中，请先结束或放弃', 'info'); return; }
+  const seq = ++resumeSeq;
+  let data;
+  try {
+    data = await api('/api/ai/review/active', { method: 'POST', body: {} });
+  } catch (e) { toast('加载失败：' + e.message, 'error'); return; }
+  // 安全待修清单 F6（2026-12-07）：连续选择两局时只打开最后一次选择——
+  // 先选一局的迟到响应到此作废（seq 已被更新），不再把页面切回先选的一局；
+  // 等待期间其他入口已开始复盘时同样不覆盖
+  if (seq !== resumeSeq || state.review) return;
+  const s = (data.sessions || []).find((x) => x.sessionId === sessionId);
+  if (!s) { toast('该复盘已不存在或已过期', 'info'); renderActiveReviews(); return; }
+  applyResumeSession(s);
+  closeSettings();
+}
+
+async function abandonFromActive(sessionId) {
+  const ok2 = await confirmDialog('放弃这次复盘？已答题目将计入复盘历史（标记为「已放弃」），无法继续作答。', '放弃');
+  if (!ok2) return;
+  try {
+    await api('/api/ai/review/abandon', { method: 'POST', body: { sessionId } });
+    toast('已放弃，已计入复盘历史', 'success', 2400);
+  } catch (e) {
+    toast('放弃失败：' + e.message, 'error');
+    return;
+  }
+  renderActiveReviews();
+  // 功能报告 3-F6：放弃成功后同步——被放弃的是当前正在答的这一局时退出题面（防止关掉设置
+  // 后回到已失效会话）；历史列表立即刷新，归档记录即刻可见
+  if (state.review && state.review.sessionId === sessionId) closeReviewView();
+  loadReviewHistory();
 }
 
 /** F03：放弃复盘（计入历史并标记「已放弃」，不生成 AI 报告，不可续答） */
@@ -2339,7 +2647,6 @@ async function abandonReview() {
     toast('放弃失败：' + e.message, 'error');
     return;
   }
-  clearStore(RV_KEY);
   closeReviewView();
 }
 
@@ -2357,9 +2664,8 @@ async function endReview(showReport) {
     // 审查 P-2b：历史写入失败时服务端保留了 done 会话——保留「继续上次复盘」入口，
     // 用户清理旧记录腾出配额后可重新生成报告；成功则照旧清除标记
     if (state.report.historySaved === false) {
-      toast('报告已生成，但保存到复盘历史失败（磁盘或配额原因）。可清理旧记录后，从「继续上次复盘」重新生成', 'info', 6000);
-    } else {
-      clearStore(RV_KEY); // 复盘正常结束：清除活跃会话标记
+      // 审查 P-2：历史写入失败时服务端保留了活跃会话（done 状态）——重新打开页面会从活跃列表提示补报告（功能报告 3-#6）
+      toast('复盘记录保存失败：本局已保留，重新打开页面会收到生成报告提示', 'error', 6000);
     }
     if (showReport) {
       showReportView();
@@ -2555,6 +2861,7 @@ function switchSettingsTab(tab) {
     $('#historyList').classList.remove('hidden');
   } else if (tab === 'history') {
     loadReviewHistory(); // 切到历史 Tab 时懒加载列表
+    renderActiveReviews(); // 功能报告 3-F6b：历史页打开时刷新「进行中的复盘」主动入口
   } else if (tab === 'trash') {
     loadTrashItems(); // 切到回收站 Tab 时懒加载列表
   } else if (tab === 'guide') {
@@ -3303,7 +3610,11 @@ function bindEvents() {
       return;
     }
     if (e.key !== 'Escape' || e.defaultPrevented || e.isComposing) return;
-    if (!$('#confirmDialog').classList.contains('hidden')) $('#confirmCancelBtn').click();
+    if (!$('#confirmDialog').classList.contains('hidden')) {
+      // 图中验证反馈2：ESC 走「关闭保留」语义（等同点空白遮罩），不再等同点击「丢弃」；
+      // 未登记 dismiss 回调的旧弹窗回退为点击取消按钮（行为不变）
+      if (activeConfirmDismiss) activeConfirmDismiss(); else $('#confirmCancelBtn').click();
+    }
     else if (!$('#settingsModal').classList.contains('hidden')) closeSettings();
     else if (['noteActionsMenu', 'tagFilter', 'densityMenu'].some((id) => $('#' + id)?.open)) closeActionMenus(true);
     else if (!$('#summaryPanel').classList.contains('hidden')) hideSummary(true);

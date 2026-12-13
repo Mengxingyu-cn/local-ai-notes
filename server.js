@@ -546,7 +546,8 @@ async function handleAI(req, res, segments) {
     }
     if (action === 'review/start') {
       if (!body.noteId && !body.tag && !Array.isArray(body.noteIds)) throw Object.assign(new Error('缺少 noteId、tag 或 noteIds'), { statusCode: 400 });
-      return ok(res, await review.startReview(settings, body));
+      // 开局串行闸配套：resolveFresh 由路由传入——排队等待期间配置可能已变更，发送笔记前重读一次
+      return ok(res, await review.startReview(settings, body, () => storage.loadSettings()));
     }
     if (action === 'review/answer') {
       if (!body.sessionId) throw Object.assign(new Error('缺少 sessionId'), { statusCode: 400 });

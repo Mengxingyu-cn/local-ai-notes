@@ -169,7 +169,27 @@ function buildGroupContent(notes) {
 
 // 开始复盘：建会话并出第一题
 // 支持三种方式：单篇笔记（noteId）、标签组聚合（tag）、标签组内多选笔记（tag + noteIds）
-async function startReview(settings, opts) {
+// 功能报告 3-F6（2026-11-27）：开局串行闸——并发开局排队进入，后到者在调用模型前
+// 即可看到五局占满并拒绝。旧实现两局都会调用模型、后到者出题后才被写前复检拒绝，白耗一次上游调用。
+// 单进程部署用内存闸即可；前序开局 settle（模型调用有超时上限）后自动放行并自清理。
+// local 单用户：闸键固定为 'local'（server 版按 userId 分键，此处同构保留 Map 结构）。
+const startLocks = new Map(); // 闸键 -> 尾部 Promise（含失败）
+function startReview(settings, opts, resolveFresh) {
+  const prev = startLocks.get('local') || Promise.resolve();
+  const run = prev.then(runStart, runStart); // 前序成败不阻塞本局排队（名额校验由 runStart 自身处理）
+  const tail = run.catch(() => {});
+  startLocks.set('local', tail);
+  tail.then(() => {
+    if (startLocks.get('local') === tail) startLocks.delete('local');
+  });
+  return run;
+
+  // 函数体沿用原 startReview 主体（缩进未变，JS 语义不受影响）
+  async function runStart() {
+  // 排队中的复盘在发送笔记前重读 AI 配置（resolveFresh 由路由传入）——
+  // 等待期间用户可能已更换服务商/Key，入口处的设置快照已陈旧；以最新配置发送（旧服务商收不到正文）。
+  let effectiveSettings = settings;
+  if (typeof resolveFresh === 'function') effectiveSettings = resolveFresh();
   const { noteId, tag, noteIds, questions } = opts || {};
   // 题数：传入数字 → 固定题数（兼容旧逻辑）；未传 → null，由 AI 根据所选笔记自动决定
   const qCount = questions === undefined || questions === null ? null : normalizeQuestionCount(questions);
@@ -244,7 +264,7 @@ async function startReview(settings, opts) {
       { role: 'system', content: buildSystemPrompt(content, GROUP_MAX, qCount) },
     ],
   };
-  const raw = await callAI(settings, [
+  const raw = await callAI(effectiveSettings, [
     ...session.history,
     { role: 'user', content: '请开始复盘：出第 1 道题。只输出 JSON：{"question":"..."}' },
   ]);
@@ -252,9 +272,18 @@ async function startReview(settings, opts) {
   const question = (parsed && parsed.question) || raw.slice(0, 200);
   session.askedCount = 1;
   session.history.push({ role: 'assistant', content: `【问题】${question}` });
-  sessions[session.id] = session;
-  persist(sessions);
+  // 功能报告 3-#5（2026-11-25）：AI 出题期间其他标签页可能开局/推进/结束其它复盘——
+  // 写回前重读最新会话集合、只合并本局（旧实现把 callAI 前的整快照写回，会把他局变更覆盖回旧状态）
+  const freshSessions = getSessions();
+  // 功能报告 3-F6（2026-11-26）：写回前复检五局上限——快照检查后并发开局可能已占满名额；
+  // 拒绝后到者（一次出题调用的上游成本由极小并发窗口兜底）
+  if (Object.keys(freshSessions).length >= 5) {
+    throw Object.assign(new Error('活跃复盘会话过多（最多 5 个），请先结束旧的复盘'), { statusCode: 400 });
+  }
+  freshSessions[session.id] = session;
+  persist(freshSessions);
   return { sessionId: session.id, question, asked: session.askedCount, total: qCount, noteTitle: sessionNoteTitle, included, totalChars };
+  } // runStart（开局串行闸）
 }
 
 // 提交回答：评判 + 出下一题
@@ -386,6 +415,10 @@ async function endReview(settings, sessionId) {
   let session = sessions[sessionId];
   if (!session) throw Object.assign(new Error('复盘会话不存在或已过期，请重新开始'), { statusCode: 404 });
 
+  // 安全审查 5-F7 同源联动（2026-11-25）：报告生成成功后缓存进会话——归档失败的重试只重写归档，
+  // 不再重复调用模型（本地版消耗的是用户自己的 API 配额，重试同样不该重复扣费）
+  let report = session.report || null;
+  if (!report) {
   const stats = session.stats;
   let suggestionsText = '';
   try {
@@ -426,6 +459,8 @@ async function endReview(settings, sessionId) {
     noteTitle: session.noteTitle,
     finishedAt: Date.now(),
   };
+  session.report = report; // F7：缓存报告（归档失败的重试不重复调用模型）
+  }
 
   // 持久化到复盘历史（设置 → 复盘历史记录 可查看）；带 id 与笔记关联、题目原文（错题回看）
   let historySaved = true; // 审查 P-2b
