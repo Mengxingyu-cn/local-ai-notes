@@ -325,6 +325,12 @@ const state = {
   lastSavedAt: null,
   editSeq: 0,          // 编辑序号：每次输入自增；保存成功且期间无新输入才清 dirty（F01）
   saveChain: Promise.resolve(), // 保存串行链（F01：防并行 PUT 乱序覆盖）
+  lastSaveResult: null,          // 链上最后一次保存的结果（同步自 server 版报告-2 F2/报告-4 N7：flushSave 据此感知
+                                 // 在途保存的冲突/失败，绑定 noteId——另一篇笔记的结果不得作用于当前笔记）
+  editorBase: null,              // 编辑器正文对应的版本 { noteId, updatedAt }（同步自 server 版报告-4 N3/N8：
+                                 // 与列表数据分离，保存的乐观锁基线取自此，保证「显示的正文 = 提交的版本」）
+  trashIdsSet: null,             // 回收站笔记 id 集合（同步自 server 版报告-5/6 N10/N13：区分「移入回收站可恢复」
+                                 // 与「已彻底删除」——彻底删除的笔记草稿会被清扫回收，不得提示「可恢复」）
 
   // 复盘会话
   review: null,        // { sessionId, question, qIndex, correctCount, answered, done, nextQuestion, verdict }
@@ -421,20 +427,48 @@ const unwrapNote = (data) => (data && typeof data === 'object' && data.note !== 
 async function loadNotes() {
   try {
     const data = await api('/api/notes');
+    // 同步自 server 版报告-4 N3/N8：不再为当前笔记保留本地对象——编辑器版本由 state.editorBase
+    // 单独管理（fillEditor 记录、保存取用），列表可安全使用服务器最新数据：重新打开笔记时
+    // 加载最新版本，显示与导出内容一致；编辑中的版本错位由 409 冲突流程拦截
+    const editingNote = state.currentId ? state.notes.find((n) => n.id === state.currentId) : null;
     state.notes = data.notes || [];
+    // 同步自 server 版报告-4 N9 + 报告-5/6 N10/N13：当前笔记已不在服务器列表（他端删除）——按去向处理：
+    // 移入回收站：未保存输入备份为本地草稿（sweep 不清，恢复后可找回）；彻底删除：草稿将随刷新被
+    // 清扫，不备份、不承诺可恢复，明确警告手动复制；编辑器保留显示不打断输入，未保存状态保留
+    if (state.currentId && !state.notes.some((n) => n.id === state.currentId)) {
+      const inTrash = Array.isArray(data.trashIds) && data.trashIds.includes(state.currentId);
+      const backedUp = state.dirty && inTrash ? syncDraftNow(DRAFT_UID, state.currentId) : null;
+      toast('笔记「' + (editingNote ? editingNote.title || '无标题' : '无标题') + '」已在其他设备删除（' +
+        (inTrash ? '移入回收站，可恢复' : '已彻底删除') + '）。' +
+        (state.dirty ? (backedUp ? '你的未保存修改已留本地草稿，恢复笔记后可找回' : '警告：未保存修改' + (inTrash ? '未能写入本地草稿（浏览器空间不足？）' : '将随笔记删除无法找回') + '，请立即手动复制') : ''), 'info', 9000);
+    }
     state.loaded = true;
     sortNotes();
     renderNoteList();
     renderTags();
     $('#mainLoading').classList.add('hidden');
     // 功能报告 3-#2/F3：旧单键草稿迁移 + 清理已不存在笔记的草稿（分键后防无界累积）
+    // 同步自 server 版报告-1 F1 + 报告-2 N1/N2：trashIds 由 /api/notes 同一次响应携带（同一时刻
+    // 快照）——清扫名单需并入回收站 id，否则移入回收站的笔记会误清未同步草稿；响应未携带
+    // （旧版后端）时保守跳过清扫，宁可残留不误删
     const noteIdSet = new Set(state.notes.map((n) => n.id));
-    migrateLegacyDrafts(DRAFT_UID, noteIdSet);
-    sweepDrafts(DRAFT_UID, noteIdSet);
-    if (state.notes.length) {
-      await selectNote(state.notes[0].id, { saveCurrent: false });
+    let canSweep = true;
+    if (Array.isArray(data.trashIds)) {
+      for (const id of data.trashIds) noteIdSet.add(id);
+      state.trashIdsSet = new Set(data.trashIds);
     } else {
-      showEmpty();
+      canSweep = false;
+    }
+    migrateLegacyDrafts(DRAFT_UID, noteIdSet);
+    if (canSweep) sweepDrafts(DRAFT_UID, noteIdSet);
+    // 同步自 server 版报告-2 N1：仅当用户尚未选择笔记时才自动打开首篇——列表渲染与自动打开
+    // 之间不再有网络等待，正常路径不存在「用户已点击/输入后被强制切回」的窗口
+    if (!state.currentId) {
+      if (state.notes.length) {
+        await selectNote(state.notes[0].id, { saveCurrent: false });
+      } else {
+        showEmpty();
+      }
     }
     // F03：恢复上次未完成的复盘提示
     maybeResumeReview();
@@ -792,15 +826,24 @@ async function selectNote(id, opts = {}) {
   const { saveCurrent = true } = opts;
   if (saveCurrent) {
     const fr = await flushSave();
-    if (!fr.ok) {
+    // 同步自 server 版报告-2 F2 + 报告-6 N13：409 冲突——修改已留本地草稿、编辑器已重置为
+    // 服务器版本，切换无损失，直接放行（不调 syncDraftNow 以免覆盖另一份副本）
+    if (fr.conflict) {
+      toast('该笔记在其他窗口被修改，你的修改已留本地草稿，重新打开该笔记可恢复', 'info', 4200);
+    } else if (!fr.ok) {
       // 图中必修（2026-12-08）：先尝试把最新内容同步写入草稿，只有确认写入成功才提示「可恢复」；
-      // 写入失败（浏览器空间不足等）时默认留在编辑器，只有明确选择「放弃修改并离开」才切换
+      // 写入失败（浏览器空间不足等）时默认留在编辑器，只有明确选择「放弃修改并离开」才切换；
+      // 笔记已从列表移除（彻底删除/回收站）时草稿去向如实说明（同步自 server 版报告-6 N13）
       const backedUp = syncDraftNow(DRAFT_UID, state.currentId);
       if (!backedUp) {
         const res = await confirmDialog('警告：保存失败，且最新修改未能写入本地草稿（浏览器空间不足？）——现在离开将丢失。', '放弃修改并离开', { cancelLabel: '留在编辑器', dismissValue: 'dismissed' });
         if (res !== true) return; // 默认留在编辑器（含点空白/ESC 关闭）
       } else {
-        const go = await confirmDialog('当前笔记保存失败，直接切换将丢失未保存的修改（已留本地草稿，稍后可恢复）。仍要切换吗？', '仍要切换');
+        const noteGone = state.currentId && !getNote(state.currentId);
+        const goneInTrash = noteGone && state.trashIdsSet && state.trashIdsSet.has(state.currentId);
+        const go = await confirmDialog(noteGone
+          ? '该笔记已从列表移除（' + (goneInTrash ? '在回收站，恢复笔记后可从草稿找回' : '已彻底删除，草稿将在刷新列表后被清理') + '），你的修改已备份到本地草稿。仍要切换吗？'
+          : '当前笔记保存失败，直接切换将丢失未保存的修改（已留本地草稿，稍后可恢复）。仍要切换吗？', '仍要切换');
         if (!go) return;
       }
       // 审查 R-5：确认离开时已由 syncDraftNow 把当前内容落草稿（成功才提示可恢复）；
@@ -952,6 +995,9 @@ function fillEditor(note) {
   updateStats(); // 切换笔记后刷新右下角统计
   state.dirty = false;
   state.lastSavedAt = null;
+  // 同步自 server 版报告-4 N3/N8：记录编辑器正文对应的版本——保存的乐观锁基线以此为准，
+  // 列表数据随后台刷新可独立更新，两者分离后「显示的正文 = 提交的版本」恒成立
+  state.editorBase = { noteId: note.id, updatedAt: note.updatedAt || 0 };
   updateSaveStatus();
   renderQuickTags(); // 切换笔记后刷新快捷标签选中态
   toggleToc(false);   // 切换笔记后收起目录面板
@@ -1121,22 +1167,51 @@ async function performSave(opts = {}) {
   const workingKey = draftKey(saveUid, savedNoteId);
   const seq = state.editSeq; // 快照编辑序号：保存期间有新输入则不清 dirty
   const note = getNote(savedNoteId);
-  if (!note) return { ok: true };
+  if (!note) {
+    // 同步自 server 版报告-4 N9 + 报告-5 N10 + 报告-6 N13：笔记已从本地列表消失（回收站中）——
+    // 按去向区分：移入回收站的笔记备份草稿（sweep 不清，恢复后可找回，备份成功才清除未保存状态）；
+    // 彻底删除的笔记草稿将随刷新被清扫、服务器也已不存在，没有可靠可恢复的保存方式：
+    // 不备份、不误称可恢复，保留新输入与未保存状态，切换前的确认流程每次都会重新触发
+    const inTrash = state.trashIdsSet ? state.trashIdsSet.has(savedNoteId) : true; // 未知时按可恢复提示（保守）
+    if (inTrash) {
+      const backedUp = syncDraftNow(saveUid, savedNoteId);
+      if (backedUp) {
+        state.dirty = false; // 草稿写入成功：内容已安全落本地，不再反复触发保存/重试
+        toast('该笔记已移入回收站，恢复笔记后可从草稿找回——你的修改已留本地草稿', 'info', 8000);
+        return { ok: true };
+      }
+      toast('该笔记已移入回收站，且修改未能写入本地草稿（浏览器空间不足？），请立即手动复制保存', 'error', 10000);
+      return { ok: false, error: new Error('笔记已移入回收站，且修改未能写入本地草稿') };
+    }
+    toast('该笔记已彻底删除，修改无法自动保存（草稿也会随刷新列表被清理），请立即手动复制需要保留的内容', 'error', 10000);
+    return { ok: false, error: new Error('笔记已彻底删除，无法自动保存') };
+  }
 
+  // 同步自 server 版报告-4 N3/N8：乐观锁基线取「编辑器正文对应的版本」——列表对象可能已被
+  // 后台刷新更新（导入后刷新、笔记恢复后），但编辑器显示的仍是打开时的版本；
+  // 用列表版本号会静默覆盖他端/其他窗口修改，用编辑器版本则由 409 拦截提醒
+  const eb = (state.editorBase && state.editorBase.noteId === savedNoteId) ? state.editorBase.updatedAt : null;
   const payload = {
     title: $('#titleInput').value.trim(),
     content: $('#contentInput').value,
     tags: parseTags($('#tagsInput').value),
-    baseUpdatedAt: note.updatedAt || 0, // F02 乐观并发：服务器发现版本过期返回 409
+    baseUpdatedAt: (eb !== null ? eb : note.updatedAt) || 0, // F02 乐观并发：服务器发现版本过期返回 409
   };
 
   state.saving = true;
   updateSaveStatus();
   try {
     const saved = unwrapNote(await api('/api/notes/' + savedNoteId, { method: 'PUT', body: payload }));
+    // 同步自 server 版报告-3 N5：只有实际执行到服务器的保存才记录结果——空保存（无待存内容）
+    // 不得覆盖尚未被 flushSave 消费的冲突/失败状态；绑定 noteId（报告-4 N7）
+    state.lastSaveResult = { ok: true, noteId: savedNoteId };
     const fresh = getNote(savedNoteId);
     if (!fresh) return { ok: true }; // 笔记已被删除：丢弃响应
     Object.assign(fresh, saved);
+    // 同步自 server 版报告-4 N3/N8：保存成功后编辑器正文（含本次已保存部分）基于服务器新版本
+    if (state.editorBase && state.editorBase.noteId === savedNoteId) {
+      state.editorBase.updatedAt = saved.updatedAt || 0;
+    }
     // 功能报告 3-F3（2026-11-26）：只清「与服务器已确认版本一致」的草稿——在途保存期间的新输入
     // （更新版本的草稿）不能被旧保存响应清掉，否则补存失败 + 关页/崩溃会丢最后一段
     if (draftKey(saveUid, savedNoteId) === workingKey && sameCopy(readStore(workingKey), saved)) {
@@ -1175,6 +1250,7 @@ async function performSave(opts = {}) {
       // （server 版同位置的 leaveUid !== saveUid 账号守卫在 local 单用户下不适用，已省）
       if (draftKey(saveUid, savedNoteId) !== workingKey) {
         toast('草稿恢复选择已变化，本次保存未完成，请确认当前修改', 'error');
+        state.lastSaveResult = { ok: false, error: e, noteId: savedNoteId }; // 同步 server 版报告-3 N5
         return { ok: false, error: e };
       }
       const confHoldsOtherCopy = existingConf && !sameCopy(existingConf, backupPayload);
@@ -1197,12 +1273,15 @@ async function performSave(opts = {}) {
       state.dirty = false;
       state.lastSavedAt = Date.now();
       toast('该笔记刚在其它窗口被修改，已按服务器版本为准；你刚才的修改已留为本地草稿，重新打开该笔记可恢复', 'info', 6000);
-      return { ok: true };
+      // 同步自 server 版报告-1 F2（冲突语义透传）+ 报告-3 N5（结果记录）：导出/总结等调用方需知情确认
+      state.lastSaveResult = { ok: true, conflict: true, noteId: savedNoteId };
+      return { ok: true, conflict: true, noteId: savedNoteId };
     }
     // 保存失败不在此落草稿：编辑期间已有 1s 节流草稿覆盖输入，离开时有 syncDraftNow 兜底；
     // 此处再写会覆盖双份保留场景中刚恢复的工作副本（含 slot 选择语义，图中必修 2026-12-08）
     toast('保存失败：' + e.message, 'error');
     if (!state.saveTimer) state.saveTimer = setTimeout(saveCurrent, 5000);
+    state.lastSaveResult = { ok: false, error: e, noteId: savedNoteId }; // 同步 server 版报告-3 N5：失败结果必须记录（N6：此处同时重新排了 5s 重试）
     return { ok: false, error: e };
   } finally {
     state.saving = false;
@@ -1210,7 +1289,9 @@ async function performSave(opts = {}) {
   }
 }
 
-/** 对外保存入口：串行排队，返回本次保存结果（F01） */
+/** 对外保存入口：串行排队，返回本次保存结果（F01）。
+ * 同步自 server 版报告-3 N5：lastSaveResult 改由 performSave 内部记录——只有实际执行到服务器的保存才记录，
+ * 排队后因「无待存内容」早退的空保存不会覆盖尚未消费的冲突/失败状态 */
 function saveCurrent(opts = {}) {
   const p = (state.saveChain || Promise.resolve()).then(() => performSave(opts));
   state.saveChain = p.then(() => {}, () => {});
@@ -1218,12 +1299,33 @@ function saveCurrent(opts = {}) {
 }
 
 /** 切换/退出前的冲刷：等待在途保存并强制落盘一次，返回是否全部保存成功（F01） */
+/** 切换/退出前的冲刷：等待在途保存并强制落盘一次，返回是否全部保存成功（F01）。
+ * 同步自 server 版报告-2 F2 + 报告-3 N4/N5/N6 + 报告-4 N7（单用户适配：归属校验仅按 noteId） */
 async function flushSave() {
   if (state.saveTimer) { clearTimeout(state.saveTimer); state.saveTimer = null; }
   try { await state.saveChain; } catch (_) { /* 链上失败不阻断冲刷 */ }
-  if (!state.dirty) return { ok: true };
+  // 消费链上最后一次「实际执行的」保存结果（空保存不记录，不会覆盖此状态）
+  const lr = state.lastSaveResult;
+  state.lastSaveResult = null; // 消费即清：同一冲突不向连续两次冲刷重复上报
+  if (!state.dirty) {
+    // 编辑器无未保存输入：最后一次实际保存的结果就是当前内容的权威结果。
+    // 在途自动保存的 409 冲突（修改已留草稿、编辑器已重置为服务器版本）在此透传；
+    // 另一篇笔记的迟到失败/冲突不得作用于当前笔记（N7：切走后 A 的失败不得误报到 B）
+    const lrMine = lr && lr.noteId === state.currentId;
+    if (lrMine && lr.conflict) return { ok: false, conflict: true };
+    if (lrMine && !lr.ok) return { ok: false, error: lr.error };
+    return { ok: true };
+  }
+  // dirty=true——上次结果（哪怕是冲突）之后又输入了，旧结果不描述当前内容：必须先落盘最新输入
+  // （409 后本地版本号已同步为服务器版本，重存以新版本为基，新输入叠加在服务器版本上成功保存）；
+  // 保存失败则由调用方走失败确认，冲突后立即切换不再丢失刚输入的内容（N4）；
+  // 此路径失败由 performSave 内部重新安排 5s 重试，取消导出等操作不再丢重试（N6）
   const r = await performSave({ silent: true });
-  return (r.ok && !state.dirty) ? { ok: true } : { ok: false, error: r.error };
+  // 先判冲突再判成功——409 路径返回 {ok:true, conflict:true} 且已置 dirty=false
+  if (r.conflict) return { ok: false, conflict: true };
+  if (r.ok && !state.dirty) return { ok: true };
+  if (r.ok) return { ok: false, error: r.error || new Error('保存期间有新输入，未完全落盘') }; // 保存期间又有输入：视为未完全落盘（原有语义）
+  return { ok: false, error: r.error };
 }
 
 /** 两份副本是否内容一致（标题/正文/标签）——恢复流程与 409 备份选位共用 */
@@ -1373,7 +1475,7 @@ function updateSaveStatus() {
 async function createNote() {
   if (state.review) { toast('复盘进行中，请先结束复盘', 'info'); return; }
   const fr = await flushSave(); // 新建前冲刷当前笔记，防 1s 防抖窗口内丢输入（P1-8）
-  if (!fr.ok) { toast('当前笔记保存失败，已留本地草稿；请稍后再新建', 'error'); return; } // 审查 A-3：新建不再忽略保存失败
+  if (!fr.ok) { toast(fr.conflict ? '当前笔记在其他窗口被修改（你的修改已留本地草稿），请先切回该笔记处理后再新建' : '当前笔记保存失败，已留本地草稿；请稍后再新建', 'error'); return; } // 审查 A-3 + 同步自 server 版报告-2 F2：冲突时明确引导处理
   try {
     const note = unwrapNote(await api('/api/notes', { method: 'POST', body: { title: '', content: '', tags: [] } }));
     state.notes.push(note);
@@ -1392,7 +1494,7 @@ async function deleteNote(id) {
   const ok = await confirmDialog('删除这条笔记？笔记将移入回收站，可随时恢复（AI 总结一并保留）。', '删除');
   if (!ok) return;
   const fr = await flushSave(); // 冲刷防抖窗口内的输入，避免删除后 PUT 打在已删 id 上返回 404
-  if (!fr.ok) { toast('当前笔记保存失败，请稍后再删除（已留本地草稿）', 'error'); return; } // 审查 A-3：删除不再忽略保存失败
+  if (!fr.ok) { toast(fr.conflict ? '当前笔记在其他窗口被修改（你的修改已留本地草稿），请重新执行删除' : '当前笔记保存失败，请稍后再删除（已留本地草稿）', 'error'); return; } // 审查 A-3 + 同步自 server 版报告-2 F2
   try {
     await api('/api/notes/' + id, { method: 'DELETE' });
     state.notes = state.notes.filter((n) => n.id !== id);
@@ -2127,11 +2229,20 @@ async function exportNote() {
   if (!note) { toast('请先选择一条笔记', 'info'); return; }
   const fr = await flushSave(); // 先保存未落盘内容，导出最新版
   if (!fr.ok) {
-    // 审查 A-3：导出不再静默降级为旧内容，明确告知用户
-    const go = await confirmDialog('当前笔记保存失败，导出的将是已保存的版本（不含最新修改）。继续导出？', '继续导出');
+    // 审查 A-3 + 同步自 server 版报告-2 F2：冲突/失败分别明确告知
+    const go = await confirmDialog(fr.conflict
+      ? '保存时发现笔记已在其他窗口被修改（你的修改已留本地草稿）。导出的将是服务器当前版本，确认继续？'
+      : '当前笔记保存失败，导出的将是已保存的版本（不含最新修改）。继续导出？', '继续导出');
     if (!go) return;
   }
-  const safeTitle = String(note.title || '无标题').replace(/[\\/:*?"<>|]/g, '_').slice(0, 60);
+  // 同步自 server 版报告-5 N12：编辑器基准版本与列表（最新数据）版本不一致时——
+  // 屏幕显示与导出内容不同，必须明确告知，避免显示与导出悄悄不一致
+  const ebNote = (state.editorBase && state.editorBase.noteId === note.id) ? state.editorBase.updatedAt : null;
+  if (ebNote !== null && String(note.updatedAt || 0) !== String(ebNote)) {
+    const go = await confirmDialog('该笔记已在其他设备更新，编辑器中显示的仍是较早版本。导出的将是最新内容（与你当前看到的正文不同）。继续导出？', '继续导出');
+    if (!go) return;
+  }
+  const safeTitle = Array.from(String(note.title || '无标题').replace(/[\\/:*?"<>|]/g, '_')).slice(0, 60).join('') || '无标题'; // 同步自 server 版报告-1 F9：码点截断防孤立代理对
   const tags = (note.tags || []).length ? '\n\n标签：' + note.tags.join(', ') : '';
   downloadFile(safeTitle + '.md', (note.content || '') + tags + '\n');
   toast('已导出「' + (note.title || '无标题') + '」', 'success', 1600);
@@ -2186,9 +2297,14 @@ async function summarize() {
       if (!ok) return;
     }
     if (requestSeq !== summaryRequestSeq || state.currentId !== targetId || state.review) return;
-    await flushSave(); // 使用保存后的最新内容；保存失败时不提交旧内容给 AI。
+    const fr = await flushSave(); // 使用保存后的最新内容；保存失败时不提交旧内容给 AI。
     if (requestSeq !== summaryRequestSeq || state.currentId !== targetId || state.review || getNote(targetId) !== note) return;
     if (state.dirty) { toast('笔记尚未保存成功，请稍后再生成总结', 'info'); return; }
+    // 同步自 server 版报告-1 F2：保存冲突知情确认（总结将基于服务器当前版本）
+    if (fr && fr.conflict) {
+      const go = await confirmDialog('保存时发现笔记已在其他窗口被修改（你的修改已留本地草稿）。本次总结将基于服务器当前版本，确认继续？', '继续总结');
+      if (!go || requestSeq !== summaryRequestSeq || state.currentId !== targetId || state.review) return;
+    }
     if (!note.content || !note.content.trim()) { toast('这条笔记还没有内容，先写点东西吧', 'info'); return; }
     prevSummary = note.summary || '';
     state.summaryGenerating = true;
@@ -2319,7 +2435,10 @@ async function startReviewFromSelect() {
   try {
     const fr = await flushSave(); // 冲刷防抖窗口内的输入（F01），复盘基于最新内容
     if (!fr.ok) {
-      const go = await confirmDialog('保存失败：复盘将基于已保存的笔记版本进行。仍要开始吗？', '仍要开始');
+      // 同步自 server 版报告-2 F2：冲突场景单独告知（修改已留草稿，复盘基于服务器当前版本）
+      const go = await confirmDialog(fr.conflict
+        ? '保存时发现笔记已在其他窗口被修改（你的修改已留本地草稿）。复盘将基于服务器当前笔记版本，确认继续？'
+        : '保存失败：复盘将基于已保存的笔记版本进行。仍要开始吗？', '仍要开始');
       if (!go) { startBtn.disabled = false; startBtn.textContent = '开始复盘'; return; }
     }
     const pickedNotes = pickedIds.map((id) => getNote(id)).filter(Boolean);
@@ -3046,6 +3165,8 @@ async function restoreTrashItem(idx) {
   try {
     const data = await api('/api/trash/' + n.id + '/restore', { method: 'POST' });
     state.trash = items.filter((x) => x.id !== n.id);
+    // 同步自 server 版报告-6 N13：恢复后笔记已不在回收站，同步 id 集合
+    if (state.trashIdsSet) state.trashIdsSet.delete(n.id);
     renderTrashList();
     const isReview = n.trashType === 'review';
     if (isReview) {
@@ -3053,9 +3174,33 @@ async function restoreTrashItem(idx) {
       toast('已恢复复盘记录「' + (n.noteTitle || '') + '」', 'success', 1600);
       return;
     }
-    // 笔记恢复：加入本地列表（不整表重拉，避免切走当前笔记）；summary 随笔记一并恢复
+    // 笔记恢复：同步本地列表（不整表重拉，避免切走当前笔记）。
+    // 同步自 server 版报告-5 N11：同 ID 对象用恢复后的最新数据替换——本机未刷新时列表里
+    // 可能还留着恢复前的旧数据（他端改标题/加图后删除），不替换会让导出/保存确认与实际内容不一致
     const restored = (data && data.note) || n;
-    if (!getNote(restored.id)) state.notes.push(restored);
+    const existIdx = state.notes.findIndex((x) => x.id === restored.id);
+    if (existIdx >= 0) state.notes[existIdx] = restored;
+    else state.notes.push(restored);
+    // 同步自 server 版报告-4 N9 + 报告-5 N10：恢复的笔记正是当前打开的那篇——编辑器旧正文
+    // 与恢复后版本同步；未保存输入先备份，备份失败时必须经用户明确选择，不得静默覆盖
+    if (state.currentId === restored.id) {
+      let backedUp = true;
+      if (state.dirty) backedUp = syncDraftNow(DRAFT_UID, restored.id);
+      if (!backedUp) {
+        const go = await confirmDialog('警告：恢复将加载笔记的最新正文，但你的未保存修改未能写入本地草稿（浏览器空间不足？）——现在恢复将丢失未保存修改。仍要恢复吗？', '放弃修改并恢复', { cancelLabel: '暂不恢复', dismissValue: 'dismissed' });
+        if (go !== true) {
+          // 暂不恢复：笔记已在服务器恢复（不可回滚），但编辑器保留未保存输入、不重填；
+          // 编辑器基准版本仍为旧版，后续保存若与服务器版本冲突会被 409 拦截，不会静默覆盖
+          toast('笔记已在服务器恢复；编辑器保留你的未保存修改，请手动复制后再刷新或重新打开该笔记载入最新正文', 'info', 9000);
+          sortNotes();
+          renderNoteList();
+          renderTags();
+          return;
+        }
+      }
+      fillEditor(restored);
+      await maybeRestoreDraft(restored);
+    }
     sortNotes();
     renderNoteList();
     renderTags();
@@ -3075,8 +3220,15 @@ async function purgeTrashItem(idx) {
   try {
     await api('/api/trash/' + n.id, { method: 'DELETE' });
     state.trash = items.filter((x) => x.id !== n.id);
+    // 同步自 server 版报告-6 N13：同步回收站 id 集合——彻底删除后保存流程不得再误称「可恢复」
+    if (state.trashIdsSet) state.trashIdsSet.delete(n.id);
     renderTrashList();
-    toast('已彻底删除', 'success', 1400);
+    // 同步自 server 版报告-6 N13：被彻底删除的正是当前打开的笔记时，明确告知编辑器内容将无处保存
+    if (state.currentId === n.id) {
+      toast('「' + title + '」已彻底删除。编辑器中的内容（含之后的新输入）不会再保存到服务器或可恢复的草稿，请立即手动复制需要保留的内容', 'error', 10000);
+    } else {
+      toast('已彻底删除', 'success', 1400);
+    }
   } catch (e) {
     toast('删除失败：' + e.message, 'error');
   }
@@ -3090,8 +3242,16 @@ async function clearTrash() {
   try {
     await api('/api/trash/clear', { method: 'POST' });
     state.trash = [];
+    // 同步自 server 版报告-6 N13：同步回收站 id 集合
+    if (state.trashIdsSet) items.forEach((x) => state.trashIdsSet.delete(x.id));
     renderTrashList();
-    toast('回收站已清空', 'success', 1400);
+    // 同步自 server 版报告-6 N13：清空包含当前打开的笔记时，明确告知编辑器内容将无处保存
+    const curGone = state.currentId && items.find((x) => x.id === state.currentId);
+    if (curGone) {
+      toast('「' + (curGone.title || '无标题') + '」已随回收站清空被彻底删除。编辑器中的内容不会再保存到服务器或可恢复的草稿，请立即手动复制需要保留的内容', 'error', 10000);
+    } else {
+      toast('回收站已清空', 'success', 1400);
+    }
   } catch (e) {
     toast('清空失败：' + e.message, 'error');
   }

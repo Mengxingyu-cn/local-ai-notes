@@ -159,3 +159,132 @@ for (const conflict of [false, true]) {
     assert.deepEqual(openPage().copies(), [older, newer]);
   });
 }
+
+// ---------- 同步自 server 版报告-3：保存链修复回归（N4 / N5 / N6） ----------
+
+test('报告-3 N4：冲突后继续输入，立即切换：新输入以服务器版本为基保存，不丢失', async () => {
+  const { env, openPage } = fixture();
+  env.offline = false;
+  env.conflict = true;
+  const page = openPage();
+  page.edit(); // 第一次保存 → 409：修改留为草稿，编辑器重置为服务器版本，dirty=false
+  await page.run('state.saveChain');
+  // 用户在冲突提示后继续输入（不到 1 秒就要切换）
+  page.run("$('#contentInput').value = '冲突后的新输入'; state.dirty = true; state.editSeq++;");
+  env.conflict = false; // 他端不再变化
+  const fr = await page.run('flushSave()'); // 切换前的冲刷
+  assert.equal(fr.ok, true, '冲突后的新输入应以服务器新版本为基成功保存，不得因旧冲突被放行而丢失');
+  assert.equal(env.server.content, '冲突后的新输入', '新输入已落服务器（叠加在服务器版本上）');
+});
+
+test('报告-3 N5：排队中的空保存不覆盖尚未消费的冲突状态', async () => {
+  const { env, openPage } = fixture();
+  env.offline = false;
+  env.conflict = true;
+  const page = openPage();
+  page.edit(); // 第一次保存 → 409 冲突，dirty=false
+  await page.run('state.saveChain');
+  // 用户未再输入；第二次自动保存执行——无待存内容早退，不得覆盖冲突状态
+  page.run('saveCurrent()');
+  await page.run('state.saveChain');
+  const fr = await page.run('flushSave()');
+  assert.equal(fr.ok, false, '冲突不得被空保存吞掉');
+  assert.equal(fr.conflict, true, 'flushSave 必须向导出/总结等调用方透传冲突（发布/导出前才能弹额外确认）');
+});
+
+test('报告-3 N6：保存失败后冲刷，自动重试被重新安排（取消导出后重试不丢失）', async () => {
+  const { env, openPage } = fixture();
+  env.offline = true;
+  const page = openPage();
+  page.edit(); // 编辑并触发自动保存 → 失败
+  await page.run('state.saveChain');
+  const fr = await page.run('flushSave()'); // 用户点导出等操作触发的冲刷（清掉旧重试定时器后重存）
+  assert.equal(fr.ok, false, '保存失败应如实返回');
+  assert.ok(page.run('!!state.saveTimer'), '失败后应重新安排自动重试定时器');
+});
+
+// ---------- 同步自 server 版报告-4：保存结果归属与版本一致性（N7 / N9） ----------
+
+test('报告-4 N7：另一篇笔记的失败结果不作用于当前笔记（不弹假提示、不覆盖其草稿）', async () => {
+  const { env, openPage } = fixture();
+  env.offline = false;
+  const page = openPage();
+  // 模拟前一篇笔记 A 的失败结果残留（当前已切换到笔记 n=B）
+  page.run("state.lastSaveResult = { ok: false, error: new Error('offline'), noteId: 'noteA' }");
+  const fr = await page.run('flushSave()');
+  assert.equal(fr.ok, true, 'A 的失败状态不得作用于 B：flushSave 应直接放行，调用方不会走失败确认覆盖 B 的草稿');
+  // 同笔记的失败结果仍应透传
+  page.run("state.lastSaveResult = { ok: false, error: new Error('offline'), noteId: 'n' }");
+  const fr2 = await page.run('flushSave()');
+  assert.equal(fr2.ok, false, '同笔记的失败结果仍应透传给调用方');
+});
+
+test('报告-4 N7：另一篇笔记的冲突结果同样不作用于当前笔记（N5 保护不回退）', async () => {
+  const { env, openPage } = fixture();
+  env.offline = false;
+  const page = openPage();
+  // 同笔记冲突 → flushSave 透传（N5 保护保留）
+  page.run("state.lastSaveResult = { ok: true, conflict: true, noteId: 'n' }");
+  const fr = await page.run('flushSave()');
+  assert.equal(fr.conflict, true, '同笔记的冲突结果仍透传（N5 保护保留）');
+  // 跨笔记冲突 → 丢弃
+  page.run("state.lastSaveResult = { ok: true, conflict: true, noteId: 'noteA' }");
+  const fr2 = await page.run('flushSave()');
+  assert.equal(fr2.ok, true, '另一篇笔记的冲突结果不得作用于当前笔记');
+});
+
+test('报告-4 N9：笔记已不在列表时保存，内容备份为草稿而非假成功丢失', async () => {
+  const { env, openPage } = fixture();
+  env.offline = false;
+  const page = openPage();
+  // 模拟当前笔记已被其他设备删除：本地列表中已无该笔记，编辑器仍有未保存输入
+  // （trashIdsSet 未设置时保存流程按「在回收站」保守处理，备份成功后放行）
+  page.run("state.notes = []; state.dirty = true; $('#contentInput').value = '未保存输入';");
+  const fr = await page.run('performSave({ silent: true })');
+  assert.equal(fr.ok, true, '编辑器内容备份成功后放行（不再静默假成功丢内容）');
+  assert.equal(page.run("(readStore(draftKey('local','n')) || {}).content"), '未保存输入', '编辑器内容已备份为本地草稿，恢复笔记后可找回');
+  assert.equal(page.run('state.dirty'), false, '备份后不再反复触发保存/重试');
+});
+
+// ---------- 同步自 server 版报告-5/6：备份失败与彻底删除（N10 / N13） ----------
+
+test('报告-5 N10：笔记已不在列表且草稿写入失败时，未保存状态不得被清除', async () => {
+  const { env, openPage } = fixture();
+  env.offline = false;
+  env.full = true; // 浏览器存储写入失败
+  const page = openPage();
+  page.run("state.notes = []; state.dirty = true; $('#contentInput').value = '存储不足时的输入';");
+  const fr = await page.run('performSave({ silent: true })');
+  assert.equal(fr.ok, false, '备份失败应按失败处理');
+  assert.equal(page.run('state.dirty'), true, '备份失败不得清除未保存状态——否则切换时不再确认，修改静默丢失');
+});
+
+test('报告-5 N10：备份失败后多次切换尝试，每次都需确认（取消后不得静默放行）', async () => {
+  const { env, openPage } = fixture();
+  env.offline = false;
+  env.full = true;
+  const page = openPage();
+  page.run("state.notes = []; state.dirty = true; $('#contentInput').value = '存储不足时的输入';");
+  const fr1 = await page.run('flushSave()');
+  assert.equal(fr1.ok, false, '第一次切换尝试应返回失败（弹确认）');
+  // 模拟用户取消（留在编辑器）后再次切换
+  const fr2 = await page.run('flushSave()');
+  assert.equal(fr2.ok, false, '用户取消后再次切换仍需确认，不得静默放行');
+  assert.equal(page.run('state.dirty'), true, '未保存状态保留，直至用户明确放弃或存储可用');
+});
+
+test('报告-6 N13：彻底删除的笔记继续编辑，自动保存不清未保存状态、不误称可恢复', async () => {
+  const { env, openPage } = fixture();
+  env.offline = false;
+  const page = openPage();
+  // 彻底删除后：笔记不在列表、不在回收站（trashIdsSet 已同步移除）
+  page.run("state.notes = []; state.trashIdsSet = new Set(); state.dirty = true; $('#contentInput').value = '彻底删除后的输入';");
+  const fr = await page.run('performSave({ silent: true })');
+  assert.equal(fr.ok, false, '彻底删除无可靠保存方式（草稿将随刷新清理），应按失败处理让切换前必经确认');
+  assert.equal(page.run('state.dirty'), true, '没有可靠可恢复的保存结果前，保留新输入与未保存状态');
+  // 对照：仍在回收站的笔记，备份成功后放行（既有 N9/N10 语义不回退）
+  page.run("state.trashIdsSet = new Set(['n']); state.dirty = true; $('#contentInput').value = '回收站中的输入';");
+  const fr2 = await page.run('performSave({ silent: true })');
+  assert.equal(fr2.ok, true, '回收站中的笔记备份成功后放行');
+  assert.equal(page.run('state.dirty'), false, '回收站备份成功才清除未保存状态');
+});

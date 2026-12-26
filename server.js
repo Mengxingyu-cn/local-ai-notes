@@ -245,7 +245,12 @@ function handleNotes(req, res, segments) {
 
   // /api/notes
   if (segments.length === 0) {
-    if (method === 'GET') return ok(res, { notes: listNotes() });
+    if (method === 'GET') {
+      // 同步自 server 版报告-2 N1/N2 + 报告-1 F1：笔记清单与回收站 id 清单合并为同一次响应——
+      // 草稿清扫名单来自同一时刻的同一份快照（listNotes/loadTrash 均为同步读盘，无读取间隙），
+      // 消除二次请求的迟到窗口与快照时间差
+      return ok(res, { notes: listNotes(), trashIds: storage.loadTrash().map((t) => t.id) });
+    }
     if (method === 'POST') {
       return readBody(req).then((body) => {
         const notes = storage.loadNotes();
